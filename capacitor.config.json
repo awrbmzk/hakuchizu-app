@@ -1,0 +1,11 @@
+{
+  "appId": "jp.hakuchizu.navi",
+  "appName": "白地図ナビ",
+  "webDir": "www",
+  "android": {
+    "useLegacyBridge": true
+  },
+  "ios": {
+    "contentInset": "never"
+  }
+}
