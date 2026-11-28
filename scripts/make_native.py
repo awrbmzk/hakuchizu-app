@@ -70,8 +70,16 @@ WATCH = r"""
 let bgWatcherId = null;
 async function startWatch() {
   if (!NATIVE) { navigator.geolocation.watchPosition(onPos, onErr, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 }); return; }
+  const useWeb = (why) => {
+    msg('通常の位置情報で取得します（画面を消すと記録が止まります）：' + why);
+    navigator.geolocation.watchPosition(onPos, onErr, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
+  };
+  if (!window.Capacitor.isPluginAvailable || !window.Capacitor.isPluginAvailable('BackgroundGeolocation')) { useWeb('背景記録の部品が見つかりません'); return; }
   const BG = plugin('BackgroundGeolocation');
   if (PLATFORM === 'android') { try { const LN = plugin('LocalNotifications'); if (LN) await LN.requestPermissions(); } catch (e) {} }
+  msg('位置情報を開始しています…（許可を求められたら「許可」を選んでください）');
+  let gotFirst = false;
+  setTimeout(() => { if (!gotFirst) msg('まだ位置が取れていません。空が見える場所で少し待つか、設定アプリ → 白地図ナビ → 位置情報 が「常に」か「使用中のみ」になっているか確認してください。'); }, 20000);
   try {
     bgWatcherId = await BG.addWatcher({
       backgroundTitle: '白地図ナビ',
@@ -84,10 +92,12 @@ async function startWatch() {
         return;
       }
       if (!loc) return;
+      if (!gotFirst) { gotFirst = true; msg(''); }
       onPos({ timestamp: loc.time || Date.now(), coords: { longitude: loc.longitude, latitude: loc.latitude, accuracy: loc.accuracy,
         altitude: loc.altitude, speed: loc.speed, heading: loc.bearing } });
     });
-  } catch (e) { msg('位置情報を開始できません：' + e); }
+    if (!gotFirst) msg('GPSの電波を待っています…');
+  } catch (e) { useWeb(String(e && e.message || e)); }
 }
 """
 # startWatch の定義は onPos の直前に入れる
