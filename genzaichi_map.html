@@ -117,6 +117,7 @@
   <label><input type="checkbox" id="lBldg"> 建物</label>
   <label><input type="checkbox" id="lWater"> 川・水域</label>
   <label><input type="checkbox" id="lRail"> 鉄道</label>
+  <label><input type="checkbox" id="lHist"> 走った道（これまで全部）</label>
 </div>
 <div id="bgp">
   <label><input type="radio" name="bg" value="none" checked>なし（白地図だけ）</label>
@@ -155,6 +156,7 @@
   </div>
   <div class="row">
     <button id="tClear">記録を消す</button>
+    <button id="tHistClear">走った道を全部消す</button>
     <button id="tClose">閉じる</button>
   </div>
   <p class="info">
@@ -268,6 +270,8 @@ const STYLE = {
     gsi: { type: 'vector', tiles: ['gsic://{z}/{x}/{y}'], minzoom: 4, maxzoom: MAXZ },
     track: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
     imported: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
+    histOld: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
+    histNow: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
     accuracy: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
     route: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } }
   },
@@ -306,6 +310,10 @@ const STYLE = {
     { id: 'direct', type: 'line', source: 'route', filter: ['==', ['get', 'kind'], 'direct'],
       paint: { 'line-color': '#1a73e8', 'line-width': 3, 'line-dasharray': [2, 2] } },
     { id: 'acc', type: 'fill', source: 'accuracy', paint: { 'fill-color': '#1a73e8', 'fill-opacity': 0.12 } },
+    { id: 'histOld', type: 'line', source: 'histOld', layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#ff7a00', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 3, 16, 7], 'line-opacity': 0.55 } },
+    { id: 'histNow', type: 'line', source: 'histNow', layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#ff7a00', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 3, 16, 7], 'line-opacity': 0.55 } },
     { id: 'imported', type: 'line', source: 'imported', layout: { 'line-cap': 'round', 'line-join': 'round' },
       paint: { 'line-color': '#9141ac', 'line-width': 4, 'line-opacity': 0.75 } },
     { id: 'track', type: 'line', source: 'track', layout: { 'line-cap': 'round', 'line-join': 'round' },
@@ -392,6 +400,7 @@ function onPos(p) {
   if (accuracy < 60 && (!track.length || dist(track[track.length - 1], here) > 5)) {
     track.push([lng, lat, p.timestamp, p.coords.altitude != null ? Math.round(p.coords.altitude * 10) / 10 : null]); drawTrack(); saveTrack();
   }
+  if (accuracy < 60) histAdd(lng, lat, p.timestamp);
 
   if (follow) {
     const opt = { center: here, duration: 800, essential: true };
@@ -455,6 +464,9 @@ function gpxFileName() {
 function showTrk() {
   const st = trackStats();
   $('tInfo').textContent = st.n ? `記録 ${st.n.toLocaleString()} 点・約 ${st.km.toFixed(1)} km・${st.segs} 区間` + (st.from ? `（${st.from} 〜 ${st.to}）` : '') : 'まだ記録がありません。「開始」を押して走ると記録されます。';
+  const hs = histStats();
+  $('tInfo').textContent += `\n走った道（これまで全部）：${hs.days} 日分・約 ${hs.km.toFixed(1)} km`;
+  $('tInfo').style.whiteSpace = 'pre-line';
   $('trk').style.display = 'block';
 }
 $('bClear').onclick = showTrk;
@@ -675,10 +687,109 @@ function navUpdate(here) {
 // 前回のナビ中に閉じた場合は目的地を復元
 try { const d = JSON.parse(localStorage.getItem(DEST_KEY) || 'null'); if (d) map.on('load', () => startNav(d)); } catch (e) {}
 
+// ---------- 走った道（これまで通った道を日ごとに保存し、ずっと表示） ----------
+// 「記録」（GPX用・消せる）とは別に IndexedDB に保存する。1日ごとに線を間引いて保存するので何年分でも軽い。
+const HIST_DB = 'hakuchizu-history';
+let histDbP = null;
+const histDb = () => histDbP || (histDbP = new Promise((res, rej) => {
+  const r = indexedDB.open(HIST_DB, 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('days');
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+}));
+async function histReq(mode, fn) {
+  const d = await histDb();
+  return new Promise((res, rej) => {
+    const t = d.transaction('days', mode), q = fn(t.objectStore('days'));
+    t.oncomplete = () => res(q ? q.result : undefined); t.onerror = () => rej(t.error);
+  });
+}
+const pad2 = n => String(n).padStart(2, '0');
+const dayKey = t => { const d = new Date(t); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
+// 線の間引き（ダグラス・ポーカー法、許容誤差 tol メートル）
+function simplifyLine(pts, tol) {
+  if (pts.length < 3) return pts.slice();
+  const k = Math.cos(pts[0][1] * Math.PI / 180) * 111320, kl = 110540;
+  const keep = new Uint8Array(pts.length); keep[0] = keep[pts.length - 1] = 1;
+  const stack = [[0, pts.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    const ax = pts[a][0] * k, ay = pts[a][1] * kl, bx = pts[b][0] * k, by = pts[b][1] * kl;
+    const dx = bx - ax, dy = by - ay, L = Math.hypot(dx, dy) || 1e-9;
+    let md = -1, mi = -1;
+    for (let i = a + 1; i < b; i++) {
+      const d = Math.abs(dy * (pts[i][0] * k - ax) - dx * (pts[i][1] * kl - ay)) / L;
+      if (d > md) { md = d; mi = i; }
+    }
+    if (md > tol) { keep[mi] = 1; stack.push([a, mi], [mi, b]); }
+  }
+  return pts.filter((_, i) => keep[i]).map(p => [Math.round(p[0] * 1e6) / 1e6, Math.round(p[1] * 1e6) / 1e6]);
+}
+const hist = {};                 // 日付 → 保存済みの線（[[lng,lat],...] の配列）
+let histDay = null, histRaw = [], histLast = null, histDirty = false, histLastSave = 0, histNowTimer = null, histLoaded = false;
+function histFeatures(days) {
+  return days.filter(d => hist[d] && hist[d].length).map(d => ({ type: 'Feature', properties: { day: d }, geometry: { type: 'MultiLineString', coordinates: hist[d] } }));
+}
+function drawHistOld() { const s = map.getSource('histOld'); if (s) s.setData({ type: 'FeatureCollection', features: histFeatures(Object.keys(hist)) }); }
+function drawHistNow() {
+  const s = map.getSource('histNow'); if (!s) return;
+  const lines = histRaw.filter(g => g.length > 1);
+  s.setData({ type: 'FeatureCollection', features: lines.length ? [{ type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: lines } }] : [] });
+}
+async function histSave() {
+  if (!histDirty || !histDay || !histLoaded) return;   // 読み込み前に保存すると前の分を上書きしてしまうため待つ
+  histDirty = false; histLastSave = Date.now();
+  const rec = (hist[histDay] || []).concat(histRaw.map(g => simplifyLine(g, 4)).filter(g => g.length > 1));
+  try { await histReq('readwrite', st => st.put(rec, histDay)); } catch (e) { histDirty = true; }
+}
+function histAdd(lng, lat, t) {
+  const day = dayKey(t || Date.now());
+  if (day !== histDay) {                         // 日付が変わったら、前の日の分を確定して保存
+    if (histDay) { histDirty = true; const prevDay = histDay, raw = histRaw;
+      hist[prevDay] = (hist[prevDay] || []).concat(raw.map(g => simplifyLine(g, 4)).filter(g => g.length > 1));
+      histReq('readwrite', st => st.put(hist[prevDay], prevDay)).catch(() => {}); }
+    histDay = day; histRaw = []; histLast = null; drawHistOld();
+  }
+  const here = [lng, lat];
+  if (!histLast || (t - histLast[2] > GAP_MS) || dist(histLast, here) > 500) histRaw.push([]);   // 途切れ・飛びは別の線に
+  histRaw[histRaw.length - 1].push(here);
+  histLast = [lng, lat, t]; histDirty = true;
+  if (!histNowTimer) histNowTimer = setTimeout(() => { histNowTimer = null; drawHistNow(); }, 3000);
+  if (Date.now() - histLastSave > 30000) histSave();
+}
+async function histLoad() {
+  try {
+    const d = await histDb();
+    await new Promise((res, rej) => {
+      const t = d.transaction('days', 'readonly'), st = t.objectStore('days'), rq = st.openCursor();
+      rq.onsuccess = () => { const c = rq.result; if (c) { hist[c.key] = (hist[c.key] || []).concat(c.value); c.continue(); } };
+      t.oncomplete = res; t.onerror = () => rej(t.error);
+    });
+  } catch (e) {}
+  histLoaded = true; drawHistOld(); histSave();
+}
+function histStats() {
+  let m = 0; const all = Object.values(hist).flat().concat(histRaw);
+  all.forEach(g => { for (let i = 1; i < g.length; i++) m += dist(g[i - 1], g[i]); });
+  const days = new Set(Object.keys(hist).filter(d => hist[d].length)); if (histRaw.some(g => g.length > 1) && histDay) days.add(histDay);
+  return { days: days.size, km: m / 1000 };
+}
+setInterval(histSave, 20000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') histSave(); });
+window.addEventListener('pagehide', histSave);
+if (map.loaded()) histLoad(); else map.on('load', histLoad);
+let hClearArmed = false;
+$('tHistClear').onclick = async () => {
+  if (!hClearArmed) { hClearArmed = true; $('tHistClear').textContent = 'もう一度押すと全部消します'; setTimeout(() => { hClearArmed = false; $('tHistClear').textContent = '走った道を全部消す'; }, 3000); return; }
+  hClearArmed = false; $('tHistClear').textContent = '走った道を全部消す';
+  try { await histReq('readwrite', st => st.clear()); } catch (e) {}
+  for (const k of Object.keys(hist)) delete hist[k];
+  histRaw = []; histLast = null; histDirty = false; drawHistOld(); drawHistNow(); showTrk();
+};
+
 // ---------- 建物・川の表示切り替え（設定はスマホに記憶） ----------
 const LAYER_KEY = 'hakuchizu_layers_v1';
-const LAYER_GROUPS = { lBldg: ['bldg'], lWater: ['water', 'river', 'lake'], lRail: ['rail', 'rail-dash'] };
-let layerPref = { lBldg: false, lWater: false, lRail: false };
+const LAYER_GROUPS = { lBldg: ['bldg'], lWater: ['water', 'river', 'lake'], lRail: ['rail', 'rail-dash'], lHist: ['histOld', 'histNow'] };
+let layerPref = { lBldg: false, lWater: false, lRail: false, lHist: true };
 try { Object.assign(layerPref, JSON.parse(localStorage.getItem(LAYER_KEY) || '{}')); } catch (e) {}
 function applyLayers() {
   for (const [k, ids] of Object.entries(LAYER_GROUPS)) {
