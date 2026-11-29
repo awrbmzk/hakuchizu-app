@@ -123,6 +123,7 @@
   <label><input type="checkbox" id="lBldg"> 建物</label>
   <label><input type="checkbox" id="lWater"> 川・水域</label>
   <label><input type="checkbox" id="lRail"> 鉄道</label>
+  <label><input type="checkbox" id="lDash"> 破線の道（トンネル・徒歩道など）</label>
   <label><input type="checkbox" id="lHist"> 走った道（これまで全部）</label>
   <label><input type="checkbox" id="lPlan"> 走りたい道</label>
   <label><input type="checkbox" id="lSv"> ストリートビューあり（塗った道）</label>
@@ -899,8 +900,8 @@ $('pFit').onclick = () => {
 
 // ---------- 建物・川の表示切り替え（設定はスマホに記憶） ----------
 const LAYER_KEY = 'hakuchizu_layers_v1';
-const LAYER_GROUPS = { lBldg: ['bldg'], lWater: ['water', 'river', 'lake'], lRail: ['rail', 'rail-dash'], lHist: ['histOld', 'histNow'], lPlan: ['plans-case', 'plans'], lSv: ['sv'] };
-let layerPref = { lBldg: false, lWater: false, lRail: false, lHist: true, lPlan: true, lSv: true };
+const LAYER_GROUPS = { lBldg: ['bldg'], lWater: ['water', 'river', 'lake'], lRail: ['rail', 'rail-dash'], lHist: ['histOld', 'histNow'], lPlan: ['plans-case', 'plans'], lSv: ['sv'], lDash: ['road-tunnel', 'road-minor'] };
+let layerPref = { lBldg: false, lWater: false, lRail: false, lHist: true, lPlan: true, lSv: true, lDash: true };
 try { Object.assign(layerPref, JSON.parse(localStorage.getItem(LAYER_KEY) || '{}')); } catch (e) {}
 function applyLayers() {
   for (const [k, ids] of Object.entries(LAYER_GROUPS)) {
