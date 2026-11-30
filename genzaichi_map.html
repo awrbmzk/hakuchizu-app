@@ -837,8 +837,8 @@ async function loadPlans(manual) {
       .map(f => ({ type: 'Feature', properties: Object.assign({ kind: 'plan' }, f.properties || {}), geometry: f.geometry })) };
     try { localStorage.setItem(PLAN_KEY, JSON.stringify(planData)); } catch (e) {}
     drawPlansLayer();
-    if (manual) { const np = planData.features.filter(f => f.properties.kind !== 'sv').length, ns = planData.features.length - np;
-      msg(`走りたい道 ${np} 本・ストリートビューあり ${ns} 区間を読み込みました。`); setTimeout(() => msg(''), 4000); }
+    if (manual) { const cnt = k => planData.features.filter(f => f.properties.kind === k).length, ns = cnt('sv'), nw = cnt('want'), np = planData.features.length - ns - nw;
+      msg(`走りたい道 ${np} 本${nw ? `＋塗った ${nw} 区間` : ''}・ストリートビューあり ${ns} 区間を読み込みました。`); setTimeout(() => msg(''), 4000); }
   } catch (e) { if (manual) msg('走りたい道を読み込めませんでした（電波のある所で試してください）。保存済みの分を表示しています。'); }
 }
 if (map.loaded()) loadPlans(false); else map.on('load', () => loadPlans(false));
@@ -881,6 +881,13 @@ map.on('click', (e) => {
   const p = e.point, fs = map.queryRenderedFeatures([[p.x - 12, p.y - 12], [p.x + 12, p.y + 12]], { layers: ['plans'] });
   if (!fs.length) return;
   const id = fs[0].properties.id, f = planData.features.find(x => x.properties.kind !== 'sv' && x.properties.id === id) || fs[0];
+  if (f.properties && f.properties.kind === 'want' && f.geometry) {     // 塗った走りたい道：タップした所にいちばん近い1区間を対象にする
+    const t = [e.lngLat.lng, e.lngLat.lat], ls = f.geometry.type === 'MultiLineString' ? f.geometry.coordinates : [f.geometry.coordinates];
+    let best = ls[0], bd = Infinity; ls.forEach(l => { const d = l.length > 1 ? nearestOnLine(t, l).d : Infinity; if (d < bd) { bd = d; best = l; } });
+    if (!best || best.length < 2) return;
+    openPlanSheet({ type: 'Feature', properties: { name: '塗った走りたい道（この区間）' }, geometry: { type: 'LineString', coordinates: best } });
+    return;
+  }
   if (!f.geometry || f.geometry.type !== 'LineString') return;
   openPlanSheet(f);
 });
