@@ -192,6 +192,7 @@
 <div id="sheet">
   <div class="t" id="sheetT">この地点</div>
   <div class="bs">
+    <label style="flex-basis:100%;font-size:15px;margin-bottom:4px"><input type="checkbox" id="sHw" style="width:20px;height:20px;vertical-align:middle"> 高速道路（有料道路）を使う</label>
     <button class="main" id="sNav">ここへナビ</button>
     <a id="sGmap" href="#" target="_blank" rel="noopener">Googleマップで開く</a>
     <button id="sCancel">閉じる</button>
@@ -202,7 +203,7 @@
   <div class="next" id="nNext">ルートを検索中…</div>
   <div class="sapa" id="nSapa"></div>
   <div class="sub"><span id="nRemain"></span>
-    <span><button id="nVoice">音声 ON</button> <button id="nEnd">終了</button></span></div>
+    <span><button id="nHw">高速 使う</button> <button id="nVoice">音声 ON</button> <button id="nEnd">終了</button></span></div>
 </div>
 
 <div id="off">
@@ -587,6 +588,30 @@ const destMarker = new maplibregl.Marker({ element: destEl, anchor: 'bottom-left
 let pending = null;                // 長押しした地点
 let nav = null;                    // { dest, route, coords, steps, stepIdx, total, dur, lastReq, offCount, spoken }
 let voice = true;
+const HW_KEY = 'hakuchizu_use_hw';
+let useHw = true; try { useHw = localStorage.getItem(HW_KEY) !== '0'; } catch (e) {}
+function setUseHw(v) { useHw = v; try { localStorage.setItem(HW_KEY, v ? '1' : '0'); } catch (e) {}
+  $('sHw').checked = v; $('nHw').textContent = v ? '高速 使う' : '高速 使わない'; }
+// 高速を使わないときは Valhalla（FOSSGIS）で探す。結果は OSRM と同じ形にそろえる
+const VALHALLA = 'https://valhalla1.openstreetmap.de/route';
+function decode6(str) { const out = []; let i = 0, lat = 0, lng = 0;
+  while (i < str.length) { for (const k of [0, 1]) { let b, sh = 0, r = 0; do { b = str.charCodeAt(i++) - 63; r |= (b & 31) << sh; sh += 5; } while (b >= 32);
+      const d = r & 1 ? ~(r >> 1) : r >> 1; if (k === 0) lat += d; else lng += d; } out.push([lng / 1e6, lat / 1e6]); }
+  return out; }
+const VTYPE = { 1: ['depart'], 2: ['depart'], 3: ['depart'], 4: ['arrive'], 5: ['arrive'], 6: ['arrive'], 7: ['new name', 'straight'], 8: ['continue', 'straight'],
+  9: ['turn', 'slight right'], 10: ['turn', 'right'], 11: ['turn', 'sharp right'], 12: ['turn', 'uturn'], 13: ['turn', 'uturn'], 14: ['turn', 'sharp left'],
+  15: ['turn', 'left'], 16: ['turn', 'slight left'], 17: ['on ramp', 'straight'], 18: ['on ramp', 'right'], 19: ['on ramp', 'left'], 20: ['off ramp', 'right'],
+  21: ['off ramp', 'left'], 22: ['fork', 'straight'], 23: ['fork', 'right'], 24: ['fork', 'left'], 25: ['merge', 'straight'], 26: ['roundabout'], 27: ['roundabout'] };
+async function valhallaRoute(a, b) {
+  const body = { locations: [{ lon: a[0], lat: a[1] }, { lon: b[0], lat: b[1] }], costing: 'auto',
+    costing_options: { auto: { use_highways: 0, use_tolls: 0 } }, language: 'ja-JP', units: 'kilometers' };
+  const r = await fetch(VALHALLA + '?json=' + encodeURIComponent(JSON.stringify(body))); const j = await r.json();
+  if (!j.trip) throw new Error(j.error || 'NoRoute');
+  const leg = j.trip.legs[0], coords = decode6(leg.shape);
+  const steps = leg.maneuvers.map(m => { const [type, modifier] = VTYPE[m.type] || ['continue', 'straight'];
+    return { maneuver: { type, modifier, location: coords[m.begin_shape_index], exit: m.roundabout_exit_count }, name: (m.street_names || []).find(n => !/^[\d/]+$/.test(n)) || ((m.street_names || [])[0] ? (m.street_names[0]) : ''), ref: '', distance: m.length * 1000, geometry: { type: 'LineString', coordinates: coords.slice(m.begin_shape_index, m.end_shape_index + 1) } }; });
+  return { geometry: { type: 'LineString', coordinates: coords }, distance: j.trip.summary.length * 1000, duration: j.trip.summary.time, legs: [{ steps }] };
+}
 
 const fmtDist = m => m >= 1000 ? (m / 1000).toFixed(m >= 10000 ? 0 : 1) + 'km' : (Math.round(m / 10) * 10) + 'm';
 const DIRS = ['北', '北東', '東', '南東', '南', '南西', '西', '北西'];
@@ -675,6 +700,9 @@ function openSheet(lngLat, label) {
   destMarker.setLngLat(pending).addTo(map);
 }
 $('sCancel').onclick = () => { $('sheet').style.display = 'none'; if (!nav) destMarker.remove(); pending = null; };
+setUseHw(useHw);
+$('sHw').onchange = () => setUseHw($('sHw').checked);
+$('nHw').onclick = () => { setUseHw(!useHw); if (nav && last) { $('nNext').textContent = 'ルートを再検索中…'; say(useHw ? '高速道路を使うルートを探します' : '一般道だけのルートを探します'); requestRoute(last.pos); } };
 $('sNav').onclick = () => { $('sheet').style.display = 'none'; if (pending) startNav(pending); };
 
 // 長押しの検出（スマホ）：指1本で約0.6秒、ほとんど動かさなかったとき
@@ -691,10 +719,10 @@ map.on('contextmenu', (e) => openSheet(e.lngLat));   // パソコンでは右ク
 async function requestRoute(from) {
   nav.lastReq = Date.now();
   try {
-    const r = await fetch(OSRM(from, nav.dest));
-    const j = await r.json();
-    if (j.code !== 'Ok' || !j.routes.length) throw new Error(j.code);
-    const rt = j.routes[0];
+    let rt;
+    if (useHw) { const r = await fetch(OSRM(from, nav.dest)); const j = await r.json();
+      if (j.code !== 'Ok' || !j.routes.length) throw new Error(j.code); rt = j.routes[0]; }
+    else rt = await valhallaRoute(from, nav.dest);
     nav.coords = rt.geometry.coordinates; nav.total = rt.distance; nav.dur = rt.duration;
     nav.steps = rt.legs[0].steps; nav.stepIdx = 1;
     nav.steps.forEach(s => { s._i = nearestOnLine(s.maneuver.location, nav.coords).idx; }); nav.spoken = {}; nav.offline = false; nav.offCount = 0;
