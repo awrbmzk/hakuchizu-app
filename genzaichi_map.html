@@ -69,6 +69,9 @@
   #nav .next { font-size: 22px; font-weight: bold; line-height: 1.25; }
   #nav .sub { font-size: 14px; opacity: .95; margin-top: 4px; display: flex; justify-content: space-between; gap: 8px; align-items: center; }
   #nav button { padding: 6px 10px; font-size: 14px; color: #1a5fb4; }
+  #nav .sapa { font-size: 14px; margin-top: 4px; display: none; }
+  .sapaMk { background: #0b8043; color: #fff; font-size: 12px; font-weight: bold; padding: 2px 6px; border-radius: 6px; border: 2px solid #fff; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,.4); }
+  .sapaMk.pa { background: #1565c0; }
   body.navigating .hud { top: auto; bottom: calc(env(safe-area-inset-bottom) + 28px); left: 12px; transform: none; }
   .dest { width: 26px; height: 26px; border-radius: 50% 50% 50% 0; background: #e01b24; transform: rotate(-45deg); border: 3px solid #fff; box-shadow: 0 0 4px rgba(0,0,0,.5); }
   #bgp { position: absolute; right: calc(env(safe-area-inset-right) + 76px); bottom: calc(env(safe-area-inset-bottom) + 28px);
@@ -197,6 +200,7 @@
 
 <div id="nav">
   <div class="next" id="nNext">ルートを検索中…</div>
+  <div class="sapa" id="nSapa"></div>
   <div class="sub"><span id="nRemain"></span>
     <span><button id="nVoice">音声 ON</button> <button id="nEnd">終了</button></span></div>
 </div>
@@ -335,7 +339,7 @@ const STYLE = {
     { id: 'route-case', type: 'line', source: 'route', filter: ['==', ['get', 'kind'], 'route'],
       layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#ffffff', 'line-width': 11 } },
     { id: 'route', type: 'line', source: 'route', filter: ['==', ['get', 'kind'], 'route'],
-      layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#1a73e8', 'line-width': 7, 'line-opacity': 0.85 } },
+      layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': ['case', ['==', ['get', 'hw'], true], '#0b8043', '#1a73e8'], 'line-width': 7, 'line-opacity': 0.85 } },
     { id: 'direct', type: 'line', source: 'route', filter: ['==', ['get', 'kind'], 'direct'],
       paint: { 'line-color': '#1a73e8', 'line-width': 3, 'line-dasharray': [2, 2] } },
     { id: 'acc', type: 'fill', source: 'accuracy', paint: { 'fill-color': '#1a73e8', 'fill-opacity': 0.12 } },
@@ -594,9 +598,10 @@ function stepText(s) {
   if (t === 'arrive') return '目的地に到着';
   if (t === 'depart') return 'ルートに沿って出発' + name;
   if (t === 'roundabout' || t === 'rotary') return `ロータリーで${s.maneuver.exit || ''}番目の出口へ` + name;
-  if (t === 'on ramp') return `${MOD[m] || ''}で入口へ` + name;
-  if (t === 'off ramp') return `${MOD[m] || ''}で出口へ` + name;
-  if (t === 'fork') return (m && m.includes('left') ? '分岐を左へ' : '分岐を右へ') + name;
+  const dest = s.destinations ? `（${s.destinations.split(',')[0].trim()}方面）` : '';
+  if (t === 'on ramp') return `${MOD[m] ? MOD[m] + 'で' : ''}${s.name ? s.name + 'の' : ''}入口へ` + dest;
+  if (t === 'off ramp') return `${s.name ? s.name + 'で' : ''}${s.exits ? s.exits + '番' : ''}出口へ` + dest;
+  if (t === 'fork') return (m && m.includes('left') ? '分岐を左へ' : '分岐を右へ') + (dest || name);
   if (t === 'end of road') return `突き当たりを${MOD[m] || '曲がる'}` + name;
   if (t === 'continue' || t === 'new name') return (m && m !== 'straight' ? MOD[m] : '道なりに直進') + name;
   return (MOD[m] || '進む') + name;
@@ -617,6 +622,44 @@ function nearestOnLine(p, line) {
     if (d < best) { best = d; idx = i; }
   }
   return { d: best, idx };
+}
+// ---------- 高速道路とSA・PA ----------
+const isHw = s => /自動車道|高速|有料道路|スカイライン/.test(s.name || '') || /^(E\d|C\d)/.test(s.ref || '');
+const SAPA_URL = 'https://awrbmzk.github.io/hakuchizu-navi/sapa.json', SAPA_KEY = 'hakuchizu_sapa_v1';
+let sapaAll = null, sapaMarkers = [];
+async function loadSapa() {
+  if (sapaAll) return sapaAll;
+  try { const r = await fetch(SAPA_URL, { cache: 'no-cache' }); if (r.ok) { const t = await r.text(); sapaAll = JSON.parse(t); try { localStorage.setItem(SAPA_KEY, t); } catch (e) {} return sapaAll; } } catch (e) {}
+  try { sapaAll = JSON.parse(localStorage.getItem(SAPA_KEY) || 'null'); } catch (e) {}
+  return sapaAll;
+}
+const shortSapa = n => n.replace(/サービスエリア/g, 'SA').replace(/パーキングエリア/g, 'PA').replace(/\s+/g, ' ').trim();
+const baseSapa = n => shortSapa(n).replace(/[（(]?\s*(上り|下り|上り線|下り線|内回り|外回り|[東西南北]行き?)\s*[)）]?/g, '').trim();
+async function findSapa(rt) {
+  sapaMarkers.forEach(m => m.remove()); sapaMarkers = []; nav.sapa = [];
+  const hwLines = rt.legs[0].steps.filter(isHw).map(s => s.geometry.coordinates).filter(l => l.length > 1);
+  if (!hwLines.length) return;
+  const all = await loadSapa(); if (!all || !nav) return;
+  let w = 180, so = 90, e = -180, n = -90; hwLines.forEach(l => l.forEach(c => { w = Math.min(w, c[0]); e = Math.max(e, c[0]); so = Math.min(so, c[1]); n = Math.max(n, c[1]); }));
+  const cand = [];
+  for (const [lng, lat, type, name] of all) {
+    if (lng < w - 0.01 || lng > e + 0.01 || lat < so - 0.01 || lat > n + 0.01 || !name) continue;
+    const p = [lng, lat]; let best = Infinity;
+    for (const l of hwLines) { const r = nearestOnLine(p, l); if (r.d < best) best = r.d; }
+    if (best > 350) continue;
+    // 進む向きの左側か（日本は左側通行なので、左側のSA・PAに入れる）
+    const k = nearestOnLine(p, nav.coords).idx, a = nav.coords[k], b = nav.coords[Math.min(k + 1, nav.coords.length - 1)];
+    const cr = (b[0] - a[0]) * (lat - a[1]) - (b[1] - a[1]) * (lng - a[0]);
+    cand.push({ p, type, name: shortSapa(name), base: baseSapa(name), idx: k, left: cr > 0, d: best });
+  }
+  const byBase = new Map(); cand.forEach(c => { const g = byBase.get(c.base) || []; g.push(c); byBase.set(c.base, g); });
+  const keep = [];
+  byBase.forEach(g => { const hasL = g.some(c => c.left), hasR = g.some(c => !c.left); const gg = hasL && hasR ? g.filter(c => c.left) : g;
+    gg.sort((x, y) => x.d - y.d); keep.push(gg[0]); });
+  keep.sort((x, y) => x.idx - y.idx);
+  nav.sapa = keep;
+  keep.forEach(c => { const el = document.createElement('div'); el.className = 'sapaMk' + (c.type === 'PA' ? ' pa' : ''); el.textContent = c.name.includes(c.type) ? c.name : c.name + ' ' + c.type;
+    sapaMarkers.push(new maplibregl.Marker({ element: el, anchor: 'bottom' }).setLngLat(c.p).addTo(map)); });
 }
 function setRouteData(features) { const s = map.getSource('route'); if (s) s.setData({ type: 'FeatureCollection', features }); }
 
@@ -655,7 +698,11 @@ async function requestRoute(from) {
     nav.coords = rt.geometry.coordinates; nav.total = rt.distance; nav.dur = rt.duration;
     nav.steps = rt.legs[0].steps; nav.stepIdx = 1;
     nav.steps.forEach(s => { s._i = nearestOnLine(s.maneuver.location, nav.coords).idx; }); nav.spoken = {}; nav.offline = false; nav.offCount = 0;
-    setRouteData([{ type: 'Feature', properties: { kind: 'route' }, geometry: rt.geometry }]);
+    nav.cum = [0]; for (let i = 1; i < nav.coords.length; i++) nav.cum.push(nav.cum[i - 1] + dist(nav.coords[i - 1], nav.coords[i]));
+    const hwSteps = nav.steps.filter(isHw); nav.hwKm = hwSteps.reduce((t, s) => t + s.distance, 0) / 1000;
+    setRouteData([{ type: 'Feature', properties: { kind: 'route' }, geometry: rt.geometry }]
+      .concat(hwSteps.map(s => ({ type: 'Feature', properties: { kind: 'route', hw: true }, geometry: s.geometry }))));
+    findSapa(rt);
     return true;
   } catch (e) {
     nav.offline = true; nav.coords = null;
@@ -676,7 +723,7 @@ async function startNav(dest) {
   navUpdate(last.pos);
 }
 function endNav() {
-  nav = null; try { localStorage.removeItem(DEST_KEY); } catch (e) {}
+  nav = null; sapaMarkers.forEach(m => m.remove()); sapaMarkers = []; $('nSapa').style.display = 'none'; try { localStorage.removeItem(DEST_KEY); } catch (e) {}
   destMarker.remove(); setRouteData([]);
   document.body.classList.remove('navigating'); $('nav').style.display = 'none';
 }
@@ -718,6 +765,16 @@ function navUpdate(here) {
   const key = nav.stepIdx;
   if (dm < 300 && dm > 120 && !nav.spoken[key + 'f']) { nav.spoken[key + 'f'] = 1; say(`およそ${Math.round(dm / 50) * 50}メートル先、${txt}です`); }
   if (dm < 60 && !nav.spoken[key + 'n']) { nav.spoken[key + 'n'] = 1; say(`まもなく、${txt}です`); }
+  // この先のSA・PA
+  const here2 = nav.cum[near.idx] || 0, ahead = (nav.sapa || []).map(c => ({ c, d: nav.cum[c.idx] - here2 })).filter(o => o.d > -50);
+  const el = $('nSapa');
+  if (ahead.length) {
+    el.style.display = 'block';
+    el.textContent = '休憩：' + ahead.slice(0, 3).map(o => `${o.c.name.includes(o.c.type) ? o.c.name : o.c.name + ' ' + o.c.type} ${fmtDist(Math.max(0, o.d))}`).join('・');
+    const n0 = ahead[0]; if (n0.d < 2200 && n0.d > 1200 && !nav.spoken['sapa' + n0.c.idx]) { nav.spoken['sapa' + n0.c.idx] = 1;
+      say(`およそ2キロ先、${n0.c.name.replace(/SA/, 'サービスエリア').replace(/PA/, 'パーキングエリア')}です`); }
+  } else if (nav.hwKm > 0.5 && nav.steps.some(s => isHw(s) && s._i >= near.idx)) { el.style.display = 'block'; el.textContent = `高速道路を使うルート（約${nav.hwKm.toFixed(0)}km）`; }
+  else el.style.display = 'none';
 }
 // 前回のナビ中に閉じた場合は目的地を復元
 try { const d = JSON.parse(localStorage.getItem(DEST_KEY) || 'null'); if (d) map.on('load', () => startNav(d)); } catch (e) {}
